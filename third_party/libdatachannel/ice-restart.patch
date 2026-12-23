@@ -1,0 +1,268 @@
+# SPDX-License-Identifier: MPL-2.0
+# libdatachannel 4e4f4892 / libjuice 5948a416. The original file notices are retained.
+--- a/include/rtc/peerconnection.hpp
++++ b/include/rtc/peerconnection.hpp
+@@ -9,6 +9,9 @@
+ #ifndef RTC_PEER_CONNECTION_H
+ #define RTC_PEER_CONNECTION_H
+ 
++#define RTC_HAS_ICE_RESTART 1
++#define RTC_HAS_STRICT_RELAY 1
++
+ #include "candidate.hpp"
+ #include "common.hpp"
+ #include "configuration.hpp"
+@@ -97,6 +100,8 @@
+ 	bool getSelectedCandidatePair(Candidate *local, Candidate *remote);
+ 
+ 	void setLocalDescription(Description::Type type = Description::Type::Unspec, LocalDescriptionInit init = {});
++	// Start a new ICE generation on an established DTLS association.
++	void restartIce(optional<string> bindAddress = {});
+ 	void gatherLocalCandidates(std::vector<IceServer> additionalIceServers = {});
+ 	void setRemoteDescription(Description description);
+ 	void addRemoteCandidate(Candidate candidate);
+--- a/src/peerconnection.cpp
++++ b/src/peerconnection.cpp
+@@ -167,6 +167,10 @@
+ 	}
+ }
+ 
++void PeerConnection::restartIce(optional<string> bindAddress) {
++	impl()->restartIce(std::move(bindAddress));
++}
++
+ void PeerConnection::gatherLocalCandidates(std::vector<IceServer> additionalIceServers) {
+ 	auto iceTransport = impl()->getIceTransport();
+ 	if (!iceTransport || !localDescription())
+--- a/src/impl/peerconnection.cpp
++++ b/src/impl/peerconnection.cpp
+@@ -152,7 +152,37 @@
+ 	return transport;
+ }
+ 
+-shared_ptr<IceTransport> PeerConnection::initIceTransport() {
++void PeerConnection::restartIce(optional<string> bindAddress) {
++	std::lock_guard lock(signalingMutex);
++	auto dtls = getDtlsTransport();
++	auto previous = getIceTransport();
++	if (closing || !previous || !dtls || dtls->state() != Transport::State::Connected ||
++	    state != State::Connected || signalingState != SignalingState::Stable ||
++	    gatheringState != GatheringState::Complete)
++		throw std::logic_error("ICE restart requires an established connection");
++
++	// Quiesce the old path before resetting candidates. Keep a strong reference
++	// until the old receive callback has been detached from the DTLS transport.
++	previous->onStateChange(nullptr);
++	previous->onRecv(nullptr);
++	std::atomic_store(&mIceTransport, shared_ptr<IceTransport>{});
++	{
++		std::scoped_lock descriptions(mLocalDescriptionMutex, mRemoteDescriptionMutex);
++		mLocalDescription->extractCandidates();
++		mRemoteDescription->extractCandidates();
++	}
++	changeGatheringState(GatheringState::New);
++	changeIceState(IceState::New);
++	changeState(State::Connecting);
++	auto nextConfig = config;
++	nextConfig.bindAddress = std::move(bindAddress);
++	auto next = initIceTransport(&nextConfig);
++	if (!next)
++		throw std::runtime_error("Connection closed during ICE restart");
++	dtls->replaceLower(next);
++}
++
++shared_ptr<IceTransport> PeerConnection::initIceTransport(const Configuration *iceConfig) {
+ 	try {
+ 		if (auto transport = std::atomic_load(&mIceTransport))
+ 			return transport;
+@@ -160,7 +190,7 @@
+ 		PLOG_VERBOSE << "Starting ICE transport";
+ 
+ 		auto transport = std::make_shared<IceTransport>(
+-		    config, weak_bind(&PeerConnection::processLocalCandidate, this, _1),
++		    iceConfig ? *iceConfig : config, weak_bind(&PeerConnection::processLocalCandidate, this, _1),
+ 		    [this, weak_this = weak_from_this()](IceTransport::State transportState) {
+ 			    if (auto locked = weak_this.lock())
+ 				    std::invoke([=]() {
+@@ -171,7 +201,14 @@
+ 						    break;
+ 					    case IceTransport::State::Connected:
+ 						    changeIceState(IceState::Connected);
+-						    initDtlsTransport();
++						    if (auto dtls = getDtlsTransport();
++						        dtls && dtls->state() == Transport::State::Connected) {
++							    if (auto sctp = getSctpTransport();
++							        !sctp || sctp->state() == Transport::State::Connected)
++								    changeState(State::Connected);
++						    } else {
++							    initDtlsTransport();
++						    }
+ 						    break;
+ 					    case IceTransport::State::Completed:
+ 						    changeIceState(IceState::Completed);
+--- a/src/impl/peerconnection.hpp
++++ b/src/impl/peerconnection.hpp
+@@ -43,7 +43,8 @@
+ 	optional<Description> remoteDescription() const;
+ 	size_t remoteMaxMessageSize() const;
+ 
+-	shared_ptr<IceTransport> initIceTransport();
++	shared_ptr<IceTransport> initIceTransport(const Configuration *iceConfig = nullptr);
++	void restartIce(optional<string> bindAddress);
+ 	shared_ptr<DtlsTransport> initDtlsTransport();
+ 	shared_ptr<SctpTransport> initSctpTransport();
+ 	shared_ptr<IceTransport> getIceTransport() const;
+--- a/src/impl/transport.hpp
++++ b/src/impl/transport.hpp
+@@ -30,6 +30,7 @@
+ 
+ 	void registerIncoming();
+ 	void unregisterIncoming();
++	void replaceLower(shared_ptr<Transport> lower);
+ 	State state() const;
+ 
+ 	void onRecv(message_callback callback);
+--- a/src/impl/transport.cpp
++++ b/src/impl/transport.cpp
+@@ -23,16 +23,21 @@
+ }
+ 
+ void Transport::registerIncoming() {
+-	if (mLower) {
++	if (auto lower = std::atomic_load(&mLower)) {
+ 		PLOG_VERBOSE << "Registering incoming callback";
+-		mLower->onRecv(std::bind(&Transport::incoming, this, std::placeholders::_1));
++		lower->onRecv(std::bind(&Transport::incoming, this, std::placeholders::_1));
+ 	}
+ }
+ 
++void Transport::replaceLower(shared_ptr<Transport> lower) {
++	std::atomic_store(&mLower, std::move(lower));
++	registerIncoming();
++}
++
+ void Transport::unregisterIncoming() {
+-	if (mLower) {
++	if (auto lower = std::atomic_load(&mLower)) {
+ 		PLOG_VERBOSE << "Unregistering incoming callback";
+-		mLower->onRecv(nullptr);
++		lower->onRecv(nullptr);
+ 	}
+ }
+ 
+@@ -70,8 +75,8 @@
+ void Transport::incoming(message_ptr message) { recv(message); }
+ 
+ bool Transport::outgoing(message_ptr message) {
+-	if (mLower)
+-		return mLower->send(message);
++	if (auto lower = std::atomic_load(&mLower))
++		return lower->send(message);
+ 	else
+ 		return false;
+ }
+--- a/src/impl/icetransport.cpp
++++ b/src/impl/icetransport.cpp
+@@ -84,6 +84,7 @@
+ 	juice_set_log_level(level);
+ 
+ 	juice_config_t jconfig = {};
++	jconfig.relay_only = config.iceTransportPolicy == TransportPolicy::Relay;
+ 	jconfig.cb_state_changed = IceTransport::StateChangeCallback;
+ 	jconfig.cb_candidate = IceTransport::CandidateCallback;
+ 	jconfig.cb_gathering_done = IceTransport::GatheringDoneCallback;
+--- a/deps/libjuice/include/juice/juice.h
++++ b/deps/libjuice/include/juice/juice.h
+@@ -115,6 +115,7 @@
+ 	juice_cb_recv_t cb_recv;
+ 
+ 	void *user_ptr;
++	bool relay_only;
+ 
+ } juice_config_t;
+ 
+--- a/deps/libjuice/src/agent.c
++++ b/deps/libjuice/src/agent.c
+@@ -94,6 +94,7 @@
+ 	bool alloc_failed = false;
+ 	agent->ice_tcp_mode = JUICE_ICE_TCP_MODE_NONE;
+ 	agent->config.concurrency_mode = config->concurrency_mode;
++	agent->config.relay_only = config->relay_only;
+ 	agent->config.stun_server_host = alloc_string_copy(config->stun_server_host, &alloc_failed);
+ 	agent->config.stun_server_port = config->stun_server_port;
+ 	agent->config.bind_address = alloc_string_copy(config->bind_address, &alloc_failed);
+@@ -2392,6 +2393,11 @@
+ 
+ int agent_add_candidate_pair(juice_agent_t *agent, ice_candidate_t *local, // local may be NULL
+                              ice_candidate_t *remote) {
++	// Our TURN allocations relay UDP. Never open a direct TCP socket on their behalf.
++	if (local && local->type == ICE_CANDIDATE_TYPE_RELAYED &&
++	    remote->transport != ICE_CANDIDATE_TRANSPORT_UDP)
++		return 0;
++
+ 	ice_candidate_pair_t pair;
+ 	bool is_controlling = agent->mode == AGENT_MODE_CONTROLLING;
+ 	if (ice_create_candidate_pair(local, remote, is_controlling, &pair)) {
+@@ -2486,7 +2492,7 @@
+ int agent_add_candidate_pairs_for_remote(juice_agent_t *agent, ice_candidate_t *remote) {
+ 	// Here is the trick: local non-relayed candidates are undifferentiated for sending.
+ 	// Therefore, we don't need to match remote candidates with local ones.
+-	if (agent_add_candidate_pair(agent, NULL, remote))
++	if (!agent->config.relay_only && agent_add_candidate_pair(agent, NULL, remote))
+ 		return -1;
+ 
+ 	// However, we need still to differenciate local relayed candidates
+--- a/deps/libjuice/src/ice.c
++++ b/deps/libjuice/src/ice.c
+@@ -365,6 +365,14 @@
+ 			transport = "TCP";
+ 			suffix = "tcptype active";
+ 			break;
++		case ICE_CANDIDATE_TRANSPORT_TCP_TYPE_PASSIVE:
++			transport = "TCP";
++			suffix = "tcptype passive";
++			break;
++		case ICE_CANDIDATE_TRANSPORT_TCP_TYPE_SO:
++			transport = "TCP";
++			suffix = "tcptype so";
++			break;
+ 		default:
+ 			JLOG_ERROR("Unknown candidate transport");
+ 			return -1;
+--- a/src/description.cpp
++++ b/src/description.cpp
+@@ -77,6 +77,7 @@
+ 	hintType(type);
+ 
+ 	int index = -1;
++	int bundleIndex = -1;
+ 	shared_ptr<Entry> current;
+ 	std::istringstream ss(sdp);
+ 	while (ss) {
+@@ -88,6 +89,10 @@
+ 
+ 		if (match_prefix(line, "m=")) { // Media description line (aka m-line)
+ 			current = createEntry(line.substr(2), std::to_string(++index), Direction::Unknown);
++			// Match bundleMid() and generateSdp(): a rejected m-line may
++			// precede the surviving transport and carry unrelated credentials.
++			if (bundleIndex < 0 && !current->isRemoved())
++				bundleIndex = index;
+ 
+ 		} else if (match_prefix(line, "o=")) { // Origin line
+ 			std::istringstream origin(line.substr(2));
+@@ -145,13 +150,13 @@
+ 				// RFC 8839: The "ice-pwd" and "ice-ufrag" attributes can appear at either the
+ 				// session-level or media-level. When present in both, the value in the media-level
+ 				// takes precedence.
+-				if (!mIceUfrag || index == 0) // media-level for first media overrides session-level
++				if (!current || index == bundleIndex)
+ 					mIceUfrag = value;
+ 			} else if (key == "ice-pwd") {
+ 				// RFC 8839: The "ice-pwd" and "ice-ufrag" attributes can appear at either the
+ 				// session-level or media-level. When present in both, the value in the media-level
+ 				// takes precedence.
+-				if (!mIcePwd || index == 0) // media-level for first media overrides session-level
++				if (!current || index == bundleIndex)
+ 					mIcePwd = value;
+ 			} else if (key == "ice-options") {
+ 				// RFC 8839: The "ice-options" attribute is a session-level and media-level

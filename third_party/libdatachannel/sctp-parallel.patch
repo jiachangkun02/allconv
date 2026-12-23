@@ -1,0 +1,143 @@
+# SPDX-License-Identifier: MPL-2.0
+# libdatachannel 4e4f4892, after transport-concurrency.patch and usrsctp-atomics.patch.
+--- a/src/impl/sctptransport.hpp
++++ b/src/impl/sctptransport.hpp
+@@ -99,6 +99,7 @@
+ 	const size_t mMaxMessageSize;
+ 	const Ports mPorts;
+ 	struct socket *mSock;
++	std::mutex mSocketMutex;
+ 	std::optional<uint16_t> mNegotiatedStreamsCount;
+ 
+ 	Processor mProcessor;
+--- a/src/impl/sctptransport.cpp
++++ b/src/impl/sctptransport.cpp
+@@ -84,20 +84,41 @@
+ 
+ SctpTransport::InstancesSet* SctpTransport::Instances = nullptr;
+ 
+-// usrsctp's socket buffers and timers share state across associations. Use its
+-// application-driven timer API (as in programs/st_client.c) and serialize entry
+-// to the stack. Upcalls run synchronously inside the stack and enqueue work.
+-static std::mutex sctpMutex;
++namespace {
++// A socket is identified by its own AF_CONN address (this). Its input,
++// send and receive must exclude each other, including synchronous upcalls.
++// Timers, registration, socket lifetime and configuration touch shared state.
++std::mutex sctpAdmission;
++std::shared_mutex sctpStack;
++
++struct SctpExclusiveLock {
++	// Stop admitting new sockets while waiting for current operations to
++	// drain. A continuous stream of readers must not starve retransmissions.
++	std::lock_guard<std::mutex> admission{sctpAdmission};
++	std::unique_lock<std::shared_mutex> stack{sctpStack};
++};
++
++struct SctpSocketLock {
++	explicit SctpSocketLock(std::mutex &mutex) : socket(mutex) {
++		std::lock_guard admission(sctpAdmission);
++		stack.lock();
++	}
++
++	// Wait for this socket before taking either global lock.
++	std::lock_guard<std::mutex> socket;
++	std::shared_lock<std::shared_mutex> stack{sctpStack, std::defer_lock};
++};
++} // namespace
+ 
+ static void serviceTimers(steady_clock::time_point previous) {
+-	std::lock_guard lock(sctpMutex);
++	SctpExclusiveLock lock;
+ 	auto elapsed = duration_cast<milliseconds>(steady_clock::now() - previous);
+ 	usrsctp_handle_timers(to_uint32(elapsed.count()));
+ 	ThreadPool::Instance().schedule(10ms, serviceTimers, previous + elapsed);
+ }
+ 
+ static int shutdownSocket(struct socket *sock, int how) {
+-	std::lock_guard lock(sctpMutex);
++	SctpExclusiveLock lock;
+ 	return usrsctp_shutdown(sock, how);
+ }
+ 
+@@ -117,7 +138,7 @@
+ }
+ 
+ void SctpTransport::SetSettings(const SctpSettings &s) {
+-	std::lock_guard lock(sctpMutex);
++	SctpExclusiveLock lock;
+ 	// The send and receive window size of usrsctp is 256KiB, which is too small for realistic RTTs,
+ 	// therefore we increase it to 1MiB by default for better performance.
+ 	// See https://bugzilla.mozilla.org/show_bug.cgi?id=1051685
+@@ -188,7 +209,7 @@
+ 
+ 	PLOG_DEBUG << "Initializing SCTP transport";
+ 
+-	std::lock_guard lock(sctpMutex);
++	SctpExclusiveLock lock;
+ 	mSock = usrsctp_socket(AF_CONN, SOCK_STREAM, IPPROTO_SCTP, nullptr, nullptr, 0, nullptr);
+ 	if (!mSock)
+ 		throw std::runtime_error("Could not create SCTP socket, errno=" + std::to_string(errno));
+@@ -348,7 +369,7 @@
+ 
+ 	unregisterIncoming();
+ 
+-	std::lock_guard lock(sctpMutex);
++	SctpExclusiveLock lock;
+ 	usrsctp_close(mSock);
+ 
+ 	usrsctp_deregister_address(this);
+@@ -382,7 +403,7 @@
+ 	           << ", remote port=" << mPorts.remote << ")";
+ 	changeState(State::Connecting);
+ 
+-	std::lock_guard lock(sctpMutex);
++	SctpExclusiveLock lock;
+ 	auto local = getSockAddrConn(mPorts.local);
+ 	if (usrsctp_bind(mSock, reinterpret_cast<struct sockaddr *>(&local), sizeof(local)))
+ 		throw std::runtime_error("Could not bind usrsctp socket, errno=" + std::to_string(errno));
+@@ -489,7 +510,7 @@
+ 
+ 	PLOG_VERBOSE << "Incoming size=" << message->size();
+ 
+-	std::lock_guard lock(sctpMutex);
++	SctpSocketLock lock(mSocketMutex);
+ 	usrsctp_conninput(this, message->data(), message->size(), 0);
+ }
+ 
+@@ -514,7 +535,7 @@
+ 			int flags = 0;
+ 			ssize_t len;
+ 			{
+-				std::lock_guard stackLock(sctpMutex);
++				SctpSocketLock stackLock(mSocketMutex);
+ 				len = usrsctp_recvv(mSock, buffer, bufferSize, nullptr, &fromlen, &info,
+ 				                    &infolen, &infotype, &flags);
+ 			}
+@@ -699,7 +720,7 @@
+ 		break;
+ 	}
+ 
+-	std::lock_guard lock(sctpMutex);
++	SctpSocketLock lock(mSocketMutex);
+ 	ssize_t ret;
+ 	if (!message->empty()) {
+ 		ret = usrsctp_sendv(mSock, message->data(), message->size(), nullptr, 0, &spa, sizeof(spa),
+@@ -765,7 +786,7 @@
+ 	srs.srs_number_streams = 1;
+ 	srs.srs_stream_list[0] = streamId;
+ 
+-	std::lock_guard lock(sctpMutex);
++	SctpExclusiveLock lock;
+ 	if (usrsctp_setsockopt(mSock, IPPROTO_SCTP, SCTP_RESET_STREAMS, &srs, len)) {
+ 		if (errno == EINVAL) {
+ 			PLOG_DEBUG << "SCTP stream " << streamId << " already reset";
+@@ -987,7 +1008,7 @@
+ 
+ 	struct sctp_status status = {};
+ 	socklen_t len = sizeof(status);
+-	std::lock_guard lock(sctpMutex);
++	SctpExclusiveLock lock;
+ 	if (usrsctp_getsockopt(mSock, IPPROTO_SCTP, SCTP_STATUS, &status, &len))
+ 		return nullopt;
+ 
