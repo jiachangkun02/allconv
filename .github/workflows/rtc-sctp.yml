@@ -23,6 +23,10 @@ jobs:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
         with:
           persist-credentials: false
+      - uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16
+        with:
+          go-version-file: layers/l2-transport/tests/rtc/pion/go.mod
+          cache: false
       - name: Build pinned libdatachannel and the standalone L2 target
         shell: bash
         run: |
@@ -42,7 +46,7 @@ jobs:
           bash third_party/libdatachannel/build.sh "$src" "$deps"
           cmake -S layers/l2-transport -B build-rtc -DCMAKE_BUILD_TYPE=Release \
             -DCMAKE_PREFIX_PATH="$deps/install" -DMEILI_ENABLE_WEBRTC=ON \
-            -DBUILD_TESTING=ON -DMEILI_TEST_TURN=ON
+            -DBUILD_TESTING=ON -DMEILI_TEST_TURN=ON -DMEILI_TEST_PION=ON
           cmake --build build-rtc --target l2_tests
       - name: Verify loopback, ICE restart, TURN and SCTP delivery
         shell: bash
@@ -55,7 +59,7 @@ jobs:
           exe=build-rtc/src/rtc/tests/rtc_data_benchmark
           if [[ "$RUNNER_OS" == macOS ]]; then otool -L "$exe"; else ldd "$exe"; fi
           ctest --test-dir build-rtc --parallel 2 --output-on-failure --no-tests=error | tee "$RUNNER_TEMP/ctest.log"
-          grep -q 'Passed.*' "$RUNNER_TEMP/ctest.log"
+          grep -q 'rtc_pion.switch_udp_to_tcp.*Passed' "$RUNNER_TEMP/ctest.log"
           grep -q 'rtc.sctp_retransmits_one_lost_message_during_concurrent_echo' "$RUNNER_TEMP/ctest.log"
           if grep -Eq 'Skipped|Not Run|NOT_BUILT' "$RUNNER_TEMP/ctest.log"; then exit 1; fi
           "$exe" 8 128 128 8

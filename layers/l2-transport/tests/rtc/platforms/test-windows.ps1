@@ -3,6 +3,19 @@ param(
   [Parameter(Mandatory=$true)] [string] $Directory
 )
 $ErrorActionPreference = "Stop"
+
+function Invoke-MeiLiInterop {
+  param([string] $Binary, [string] $TestName)
+  # PowerShell can split an unquoted native argument at the dot in -test.v.
+  $lines = & $Binary '-test.v' '-test.timeout=90s'
+  $code = $LASTEXITCODE
+  $lines | Write-Host
+  if ($code -ne 0 -or -not ($lines -match "^--- PASS: $TestName ") -or
+      ($lines -match '--- (FAIL|SKIP):')) {
+    throw "$TestName did not complete successfully ($code)"
+  }
+}
+
 $expected = if ($Target -eq "aarch64") { "Arm64" } else { "X64" }
 $os = [System.Runtime.InteropServices.RuntimeInformation]::OSArchitecture.ToString()
 if ($os -ne $expected) { throw "Expected $expected host, got $os" }
@@ -37,11 +50,9 @@ try {
   & .\rtc_data_benchmark.exe 16 32 2048 4
   if ($LASTEXITCODE -ne 0) { throw "Fragmented message benchmark failed ($LASTEXITCODE)" }
   $env:MEILI_RTC_CALLER = (Resolve-Path -LiteralPath ".\rtc_pion_caller.exe").Path
-  & .\pion.exe -test.v -test.timeout=60s
-  if ($LASTEXITCODE -ne 0) { throw "Pion failed ($LASTEXITCODE)" }
+  Invoke-MeiLiInterop '.\pion.exe' 'TestSwitchFromUDPToTCP'
   if (Test-Path -LiteralPath ".\livekit.exe") {
-    & .\livekit.exe -test.v -test.timeout=90s
-    if ($LASTEXITCODE -ne 0) { throw "LiveKit failed ($LASTEXITCODE)" }
+    Invoke-MeiLiInterop '.\livekit.exe' 'TestMeiLiTransportWithLiveKit'
   }
 } finally {
   Pop-Location
