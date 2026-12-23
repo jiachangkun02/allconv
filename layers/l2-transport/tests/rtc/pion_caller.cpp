@@ -1,6 +1,11 @@
 #include "transport/rtc.hpp"
 #include "opus_packet.hpp"
 
+#ifdef _WIN32
+#include <cstdio>
+#include <fcntl.h>
+#include <io.h>
+#endif
 #include <iostream>
 #include <span>
 #include <stdexcept>
@@ -41,6 +46,11 @@ void check_path(RtcPeer& peer, bool tcp) {
 } // namespace
 
 int main(int argc, char** argv) try {
+#ifdef _WIN32
+    // SDP already contains CRLF. Preserve the exact bytes on both pipes.
+    if (_setmode(_fileno(stdin), _O_BINARY) == -1 || _setmode(_fileno(stdout), _O_BINARY) == -1)
+        throw std::runtime_error("could not configure binary SDP pipes");
+#endif
     const bool media = argc == 2 && std::string_view(argv[1]) == "--opus";
     if (argc != 1 && !media) throw std::invalid_argument("expected --opus");
     RtcConfig config;

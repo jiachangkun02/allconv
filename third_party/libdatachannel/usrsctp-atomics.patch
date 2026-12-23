@@ -30,6 +30,24 @@
  		} else { \
 --- a/deps/usrsctp/usrsctplib/netinet/sctp_pcb.c
 +++ b/deps/usrsctp/usrsctplib/netinet/sctp_pcb.c
+@@ -1065,7 +1065,7 @@
+ 	 */
+ 	LIST_FOREACH(inp, ephead, sctp_hash) {
+ 		SCTP_INP_RLOCK(inp);
+-		if (inp->sctp_flags & SCTP_PCB_FLAGS_SOCKET_ALLGONE) {
++		if (SCTP_LOAD_UINT32(&inp->sctp_flags) & SCTP_PCB_FLAGS_SOCKET_ALLGONE) {
+ 			SCTP_INP_RUNLOCK(inp);
+ 			continue;
+ 		}
+@@ -1127,7 +1127,7 @@
+ 		}
+ #endif
+ 		/* check to see if the ep has one of the addresses */
+-		if ((inp->sctp_flags & SCTP_PCB_FLAGS_BOUNDALL) == 0) {
++		if ((SCTP_LOAD_UINT32(&inp->sctp_flags) & SCTP_PCB_FLAGS_BOUNDALL) == 0) {
+ 			/* We are NOT bound all, so look further */
+ 			int match = 0;
+ 
 @@ -1752,6 +1752,7 @@
  	int i;
  #endif
@@ -84,6 +102,24 @@
  			SCTP_INP_RUNLOCK(inp);
  			continue;
  		}
+@@ -2345,7 +2348,7 @@
+ 	                                                        SCTP_BASE_INFO(hashasocmark))];
+ 	LIST_FOREACH(stcb, head, sctp_asocs) {
+ 		SCTP_INP_RLOCK(stcb->sctp_ep);
+-		if (stcb->sctp_ep->sctp_flags & SCTP_PCB_FLAGS_SOCKET_ALLGONE) {
++		if (SCTP_LOAD_UINT32(&stcb->sctp_ep->sctp_flags) & SCTP_PCB_FLAGS_SOCKET_ALLGONE) {
+ 			SCTP_INP_RUNLOCK(stcb->sctp_ep);
+ 			continue;
+ 		}
+@@ -7619,7 +7622,7 @@
+ 		 * be wrong with this assumption, but we will go
+ 		 * with it for now :-)
+ 		 */
+-		if (stcb->sctp_ep->sctp_flags & SCTP_PCB_FLAGS_SOCKET_ALLGONE) {
++		if (SCTP_LOAD_UINT32(&stcb->sctp_ep->sctp_flags) & SCTP_PCB_FLAGS_SOCKET_ALLGONE) {
+ 			continue;
+ 		}
+ 		if (stcb->asoc.my_vtag == tag) {
 @@ -8006,7 +8009,7 @@
  	uint32_t old_flags, new_flags;
  

@@ -60,3 +60,72 @@ jobs:
           if grep -Eq 'Skipped|Not Run|NOT_BUILT' "$RUNNER_TEMP/ctest.log"; then exit 1; fi
           "$exe" 8 128 128 8
           "$exe" 16 32 2048 4
+
+  windows-cross:
+    name: Cross-compile Windows ${{ matrix.arch }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        arch: [x86_64, aarch64]
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16
+        with:
+          go-version-file: layers/l2-transport/tests/rtc/pion/go.mod
+          cache: false
+      - name: Check toolchain and OpenSSL sources, then cross-compile on Linux
+        shell: bash
+        env:
+          TARGET: ${{ matrix.arch }}
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP"
+          curl --retry 3 -fsSL 'https://github.com/mstorsjo/llvm-mingw/releases/download/20261215/llvm-mingw-20261215-ucrt-ubuntu-22.04-x86_64.tar.xz' -o llvm.tar.xz
+          curl --retry 3 -fsSL 'https://github.com/openssl/openssl/releases/download/openssl-3.5.10/openssl-3.5.10.tar.gz' -o ssl.tar.gz
+          echo '7f4e94c4c3a22644d55d161c15c3c0cb4aae2373a83af87e460bb8c0af7058be  llvm.tar.xz' | sha256sum -c -
+          echo '809c73022dfbda5dc7c6c6908cb838d59cbbace61c02f4e6b5cbf0b3c456ca03  ssl.tar.gz' | sha256sum -c -
+          mkdir llvm ssl
+          tar -xf llvm.tar.xz -C llvm --strip-components=1
+          tar -xf ssl.tar.gz -C ssl --strip-components=1
+          git clone --quiet --depth 1 --branch v0.24.2 https://github.com/paullouisageneau/libdatachannel.git libdatachannel
+          test "$(git -C libdatachannel rev-parse HEAD)" = 4e4f4892dccb2a57fe3a490d0c9d958de4244e74
+          git -C libdatachannel submodule update --init --depth 1 --jobs 4 -- deps/libjuice deps/libsrtp deps/plog deps/usrsctp
+          cd "$GITHUB_WORKSPACE"
+          bash layers/l2-transport/tests/rtc/platforms/build-windows.sh \
+            "$TARGET" "$RUNNER_TEMP/llvm" "$RUNNER_TEMP/ssl" "$RUNNER_TEMP/libdatachannel" "$RUNNER_TEMP/cross"
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
+        with:
+          name: rtc-windows-${{ matrix.arch }}
+          path: ${{ runner.temp }}/cross/windows-${{ matrix.arch }}
+          if-no-files-found: error
+          retention-days: 1
+
+  windows-run:
+    name: Native Windows ${{ matrix.arch }}
+    needs: windows-cross
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {os: windows-2025, arch: x86_64}
+          - {os: windows-11-arm, arch: aarch64}
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131
+        with:
+          name: rtc-windows-${{ matrix.arch }}
+          path: ${{ runner.temp }}/meili-rtc
+      - name: Check PE architecture and run all RTC and Pion tests
+        shell: pwsh
+        env:
+          TARGET: ${{ matrix.arch }}
+        run: |
+          ./layers/l2-transport/tests/rtc/platforms/test-windows.ps1 -Target $env:TARGET -Directory "$env:RUNNER_TEMP/meili-rtc"
