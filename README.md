@@ -1,8 +1,8 @@
-# MeiLi AI Voice Framework
+# allconv AI Voice Framework
 
 [项目进度与验收记录](PROJECT-PROGRESS.md)
 
-MeiLi 是面向语音 AI 应用的框架。当前提供 C++20 原生核心、Node-API 语音绑定和 TypeScript 模型与对话接口。Graph、Workflow 和用于构建 Agent 的应用 SDK 属于目标架构。Linux 上的原生核心已覆盖本地音视频处理、WebRTC 媒体和 DataChannel、SIP 通话、WebSocket 及 ALSA 采集与播放。
+allconv 是面向语音 AI 应用的框架。当前提供 C++20 原生核心、Node-API 语音绑定和 TypeScript 模型与对话接口。Graph、Workflow 和用于构建 Agent 的应用 SDK 属于目标架构。Linux 上的原生核心已覆盖本地音视频处理、WebRTC 媒体和 DataChannel、SIP 通话、WebSocket 及 ALSA 采集与播放。
 
 [L2 Transport](layers/l2-transport/AGENTS.md) 和 [L3 Media Engine](layers/l3-media-engine/AGENTS.md) 分别维护协议端点和媒体处理。可独立启用所需后端，也可在本机跑通从 PCM、I420 到网络对端再解码的链路。
 
