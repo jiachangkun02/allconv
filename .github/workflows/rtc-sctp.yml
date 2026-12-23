@@ -1,0 +1,62 @@
+name: MeiLi RTC platform tests
+
+on:
+  push:
+    branches:
+      - test/rtc-sctp-platforms-20261223
+
+permissions:
+  contents: read
+
+jobs:
+  rtc:
+    name: RTC on ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-15, macos-15-intel, ubuntu-24.04-arm, ubuntu-24.04]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 25
+    env:
+      CMAKE_BUILD_PARALLEL_LEVEL: 3
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          persist-credentials: false
+      - name: Build pinned libdatachannel and the standalone L2 target
+        shell: bash
+        run: |
+          set -euo pipefail
+          uname -sm
+          cmake --version
+          c++ --version
+          src="$RUNNER_TEMP/libdatachannel"
+          deps="$RUNNER_TEMP/rtc-deps"
+          git clone --quiet --depth 1 --branch v0.24.2 https://github.com/paullouisageneau/libdatachannel.git "$src"
+          test "$(git -C "$src" rev-parse HEAD)" = 4e4f4892dccb2a57fe3a490d0c9d958de4244e74
+          git -C "$src" submodule update --init --depth 1 --jobs 4 -- deps/libjuice deps/libsrtp deps/plog deps/usrsctp
+          if [[ "$RUNNER_OS" == macOS ]]; then
+            export OPENSSL_ROOT_DIR="$(brew --prefix openssl@3)"
+            export MACOSX_DEPLOYMENT_TARGET=14.0
+          fi
+          bash third_party/libdatachannel/build.sh "$src" "$deps"
+          cmake -S layers/l2-transport -B build-rtc -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_PREFIX_PATH="$deps/install" -DMEILI_ENABLE_WEBRTC=ON \
+            -DBUILD_TESTING=ON -DMEILI_TEST_TURN=ON
+          cmake --build build-rtc --target l2_tests
+      - name: Verify loopback, ICE restart, TURN and SCTP delivery
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ "$RUNNER_OS" == macOS ]] && ! ifconfig lo0 | grep -q 'inet 127\.0\.0\.2 '; then
+            sudo ifconfig lo0 alias 127.0.0.2 up
+            trap 'sudo ifconfig lo0 -alias 127.0.0.2' EXIT
+          fi
+          exe=build-rtc/src/rtc/tests/rtc_data_benchmark
+          if [[ "$RUNNER_OS" == macOS ]]; then otool -L "$exe"; else ldd "$exe"; fi
+          ctest --test-dir build-rtc --parallel 2 --output-on-failure --no-tests=error | tee "$RUNNER_TEMP/ctest.log"
+          grep -q 'Passed.*' "$RUNNER_TEMP/ctest.log"
+          grep -q 'rtc.sctp_retransmits_one_lost_message_during_concurrent_echo' "$RUNNER_TEMP/ctest.log"
+          if grep -Eq 'Skipped|Not Run|NOT_BUILT' "$RUNNER_TEMP/ctest.log"; then exit 1; fi
+          "$exe" 8 128 128 8
+          "$exe" 16 32 2048 4

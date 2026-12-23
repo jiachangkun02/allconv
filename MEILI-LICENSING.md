@@ -19,6 +19,8 @@ A company may run MeiLi internally under the public license. For example, a call
 | Rigtorp SPSCQueue | [MIT](third_party/rigtorp-spscqueue/LICENSE) |
 | Boost.Pool header subset | [Boost Software License 1.0](third_party/boost-pool/LICENSE_1_0.txt) |
 | GoogleTest | [BSD 3-Clause](third_party/googletest/LICENSE) |
+| libdatachannel and libjuice [ICE patch](third_party/libdatachannel/ice-restart.patch), [transport concurrency patch](third_party/libdatachannel/transport-concurrency.patch) and [SCTP concurrency patch](third_party/libdatachannel/sctp-parallel.patch) | [Mozilla Public License 2.0](third_party/libdatachannel/LICENSE) |
+| usrsctp [atomic reads patch](third_party/libdatachannel/usrsctp-atomics.patch) | [BSD 2-Clause and BSD 3-Clause](third_party/libdatachannel/usrsctp-NOTICES) |
 | Folly (including XLOG) | `LICENSE` in [Folly 5b47ae4](third_party/folly/folly-5b47ae4.tar.gz) |
 | fast_float | `LICENSE-APACHE`, `LICENSE-BOOST` and `LICENSE-MIT` in [fast_float 8.0.0](third_party/folly/fast_float-8.0.0.tar.gz) |
 | fmt | `LICENSE` in [fmt 12.1.0](third_party/folly/fmt-12.1.0.tar.gz) |

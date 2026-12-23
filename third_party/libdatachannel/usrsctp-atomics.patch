@@ -1,0 +1,106 @@
+# SPDX-License-Identifier: BSD-2-Clause AND BSD-3-Clause
+# usrsctp fec583d5. See usrsctp-NOTICES for the upstream copyright notices.
+--- a/deps/usrsctp/usrsctplib/user_atomic.h
++++ b/deps/usrsctp/usrsctplib/user_atomic.h
+@@ -41,6 +41,14 @@
+ 
+ #include <stdio.h>
+ #include <sys/types.h>
++
++/* Read counters and flags that other associations update atomically.
++ * These snapshots do not publish any associated data. */
++#if defined(__GNUC__) || defined(__clang__)
++#define SCTP_LOAD_UINT32(p) __atomic_load_n((p), __ATOMIC_RELAXED)
++#else
++#define SCTP_LOAD_UINT32(p) ((uint32_t)atomic_fetchadd_int((p), 0))
++#endif
+ 
+ #if defined(__APPLE__) || defined(_WIN32)
+ #if defined(_WIN32)
+--- a/deps/usrsctp/usrsctplib/netinet/sctp_var.h
++++ b/deps/usrsctp/usrsctplib/netinet/sctp_var.h
+@@ -152,7 +152,7 @@
+ 			(_chk)->whoTo = NULL; \
+ 		} \
+ 		if (((_stcb)->asoc.free_chunk_cnt > SCTP_BASE_SYSCTL(sctp_asoc_free_resc_limit)) || \
+-		    (SCTP_BASE_INFO(ipi_free_chunks) > SCTP_BASE_SYSCTL(sctp_system_free_resc_limit))) { \
++		    (SCTP_LOAD_UINT32(&SCTP_BASE_INFO(ipi_free_chunks)) > SCTP_BASE_SYSCTL(sctp_system_free_resc_limit))) { \
+ 			SCTP_ZONE_FREE(SCTP_BASE_INFO(ipi_zone_chunk), (_chk)); \
+ 			SCTP_DECR_CHK_COUNT(); \
+ 		} else { \
+--- a/deps/usrsctp/usrsctplib/netinet/sctp_pcb.c
++++ b/deps/usrsctp/usrsctplib/netinet/sctp_pcb.c
+@@ -1752,6 +1752,7 @@
+ 	int i;
+ #endif
+ 	int  fnd;
++	uint32_t flags;
+ 
+ #ifdef INET
+ 	sin = NULL;
+@@ -1788,17 +1789,18 @@
+ 
+ 	LIST_FOREACH(inp, head, sctp_hash) {
+ 		SCTP_INP_RLOCK(inp);
+-		if (inp->sctp_flags & SCTP_PCB_FLAGS_SOCKET_ALLGONE) {
++		flags = SCTP_LOAD_UINT32(&inp->sctp_flags);
++		if (flags & SCTP_PCB_FLAGS_SOCKET_ALLGONE) {
+ 			SCTP_INP_RUNLOCK(inp);
+ 			continue;
+ 		}
+-		if ((inp->sctp_flags & SCTP_PCB_FLAGS_BOUNDALL) &&
++		if ((flags & SCTP_PCB_FLAGS_BOUNDALL) &&
+ 		    (inp->sctp_lport == lport)) {
+ 			/* got it */
+ 			switch (nam->sa_family) {
+ #ifdef INET
+ 			case AF_INET:
+-				if ((inp->sctp_flags & SCTP_PCB_FLAGS_BOUND_V6) &&
++				if ((flags & SCTP_PCB_FLAGS_BOUND_V6) &&
+ 				    SCTP_IPV6_V6ONLY(inp)) {
+ 					/* IPv4 on a IPv6 socket with ONLY IPv6 set */
+ 					SCTP_INP_RUNLOCK(inp);
+@@ -1816,7 +1818,7 @@
+ #ifdef INET6
+ 			case AF_INET6:
+ 				/* A V6 address and the endpoint is NOT bound V6 */
+-				if ((inp->sctp_flags & SCTP_PCB_FLAGS_BOUND_V6) == 0) {
++				if ((flags & SCTP_PCB_FLAGS_BOUND_V6) == 0) {
+ 					SCTP_INP_RUNLOCK(inp);
+ 					continue;
+ 				}
+@@ -1886,11 +1888,12 @@
+ 	 */
+ 	LIST_FOREACH(inp, head, sctp_hash) {
+ 		SCTP_INP_RLOCK(inp);
+-		if (inp->sctp_flags & SCTP_PCB_FLAGS_SOCKET_ALLGONE) {
++		flags = SCTP_LOAD_UINT32(&inp->sctp_flags);
++		if (flags & SCTP_PCB_FLAGS_SOCKET_ALLGONE) {
+ 			SCTP_INP_RUNLOCK(inp);
+ 			continue;
+ 		}
+-		if ((inp->sctp_flags & SCTP_PCB_FLAGS_BOUNDALL)) {
++		if ((flags & SCTP_PCB_FLAGS_BOUNDALL)) {
+ 			SCTP_INP_RUNLOCK(inp);
+ 			continue;
+ 		}
+@@ -8006,7 +8009,7 @@
+ 	uint32_t old_flags, new_flags;
+ 
+ 	do {
+-		old_flags = inp->sctp_flags;
++		old_flags = SCTP_LOAD_UINT32(&inp->sctp_flags);
+ 		new_flags = old_flags | flags;
+ 	} while (atomic_cmpset_int(&inp->sctp_flags, old_flags, new_flags) == 0);
+ }
+--- a/deps/usrsctp/usrsctplib/netinet/sctputil.c
++++ b/deps/usrsctp/usrsctplib/netinet/sctputil.c
+@@ -1527,7 +1527,7 @@
+ 		SCTP_INP_RLOCK(it->inp);
+ 	}
+ 	while (((it->pcb_flags) &&
+-	        ((it->inp->sctp_flags & it->pcb_flags) != it->pcb_flags)) ||
++	        ((SCTP_LOAD_UINT32(&it->inp->sctp_flags) & it->pcb_flags) != it->pcb_flags)) ||
+ 	       ((it->pcb_features) &&
+ 		((it->inp->sctp_features & it->pcb_features) != it->pcb_features))) {
+ 		/* endpoint flags or features don't match, so keep looking */
