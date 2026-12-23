@@ -27,7 +27,8 @@ done
     cd "$root/src"
     git apply --no-index "$here/ice-restart.patch"
     git apply --no-index "$here/transport-concurrency.patch"
-    # Keep the original two-patch build available for reproducible comparisons.
+    git apply --no-index "$here/srtp-windows-format.patch"
+    # Keep the previous SCTP implementation available for paired measurements.
     if [[ ${MEILI_SCTP_MODE:-parallel} == parallel ]]; then
         git apply --no-index "$here/usrsctp-atomics.patch"
         git apply --no-index "$here/sctp-parallel.patch"

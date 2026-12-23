@@ -14,7 +14,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [macos-15, macos-15-intel, ubuntu-24.04-arm, ubuntu-24.04]
+        os: [macos-26, macos-15-intel, ubuntu-24.04-arm, ubuntu-24.04]
     runs-on: ${{ matrix.os }}
     timeout-minutes: 25
     env:
@@ -60,6 +60,16 @@ jobs:
           if grep -Eq 'Skipped|Not Run|NOT_BUILT' "$RUNNER_TEMP/ctest.log"; then exit 1; fi
           "$exe" 8 128 128 8
           "$exe" 16 32 2048 4
+
+      - name: Compare old and new SCTP builds on the same Linux runner
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          set -euo pipefail
+          MEILI_SCTP_MODE=serial bash third_party/libdatachannel/build.sh "$RUNNER_TEMP/libdatachannel" "$RUNNER_TEMP/serial"
+          python3 layers/l2-transport/tests/rtc/compare_data.py build-rtc/src/rtc/tests/rtc_data_benchmark \
+            "$RUNNER_TEMP/serial/install/lib" "$RUNNER_TEMP/rtc-deps/install/lib" \
+            --pairs 1 32 64 --repeats 4 --requests 8192
 
   windows-cross:
     name: Cross-compile Windows ${{ matrix.arch }}
