@@ -79,8 +79,6 @@ jobs:
     name: Cross-compile Windows ${{ matrix.arch }}
     runs-on: ubuntu-24.04
     timeout-minutes: 30
-    env:
-      MAKEFLAGS: -k
     strategy:
       fail-fast: false
       matrix:
@@ -145,3 +143,154 @@ jobs:
           TARGET: ${{ matrix.arch }}
         run: |
           ./layers/l2-transport/tests/rtc/platforms/test-windows.ps1 -Target $env:TARGET -Directory "$env:RUNNER_TEMP/meili-rtc"
+
+  unix-cross:
+    name: Cross-compile ${{ matrix.target }} ${{ matrix.arch }} from ${{ matrix.host }}
+    runs-on: ${{ matrix.host }}
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {target: linux, arch: aarch64, host: ubuntu-24.04, packages: g++-aarch64-linux-gnu}
+          - {target: linux, arch: x86_64, host: ubuntu-24.04-arm, packages: g++-x86-64-linux-gnu}
+          - {target: macos, arch: aarch64, host: ubuntu-24.04, packages: llvm}
+          - {target: macos, arch: x86_64, host: ubuntu-24.04, packages: llvm}
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16
+        with:
+          go-version-file: layers/l2-transport/tests/rtc/pion/go.mod
+          cache: false
+      - name: Prepare the cross toolchain and build the transfer archive
+        shell: bash
+        env:
+          TARGET: ${{ matrix.target }}
+          ARCH: ${{ matrix.arch }}
+          TOOLS: ${{ matrix.packages }}
+          CMAKE_BUILD_PARALLEL_LEVEL: 3
+        run: |
+          set -euo pipefail
+          uname -sm
+          sudo apt-get -qq update
+          sudo apt-get install -y --no-install-recommends "$TOOLS"
+          cd "$RUNNER_TEMP"
+          curl --retry 3 -fsSL 'https://github.com/openssl/openssl/releases/download/openssl-3.5.10/openssl-3.5.10.tar.gz' -o ssl.tar.gz
+          echo '809c73022dfbda5dc7c6c6908cb838d59cbbace61c02f4e6b5cbf0b3c456ca03  ssl.tar.gz' | sha256sum -c -
+          mkdir ssl
+          tar -xf ssl.tar.gz -C ssl --strip-components=1
+          src="$RUNNER_TEMP/libdatachannel"
+          git clone --quiet --depth 1 --branch v0.24.2 https://github.com/paullouisageneau/libdatachannel.git "$src"
+          test "$(git -C "$src" rev-parse HEAD)" = 4e4f4892dccb2a57fe3a490d0c9d958de4244e74
+          git -C "$src" submodule update --init --depth 1 --jobs 4 -- deps/libjuice deps/libsrtp deps/plog deps/usrsctp
+          here="$GITHUB_WORKSPACE/layers/l2-transport/tests/rtc/platforms"
+          out="$RUNNER_TEMP/meili-$TARGET-$ARCH.tar.gz"
+          if [[ $TARGET == macos ]]; then
+            curl --retry 3 -fsSL 'https://files.pythonhosted.org/packages/9d/ef/494f128ea7ec3345850bbd75d2cb7b987006fb5601c37543e8fa83e5e3d4/ziglang-0.14.1-py3-none-manylinux_2_12_x86_64.manylinux2010_x86_64.musllinux_1_1_x86_64.whl' -o zig.zip
+            echo '6eb9d4d759b292c83810dbee2e9e8e3fbfbf01d864e6e9811bae711fd74e1c2f  zig.zip' | sha256sum -c -
+            unzip -q zig.zip 'ziglang/*'
+            chmod +x ziglang/zig
+            export PATH="$RUNNER_TEMP/ziglang:$PATH"
+            export MEILI_ROOT="$GITHUB_WORKSPACE" RTC_CLONE="$src" SSL_SOURCE="$RUNNER_TEMP/ssl"
+            export MEILI_MAC_OUT="$RUNNER_TEMP/mac" MEILI_TEST_PION=ON
+            bash "$here/macos/darwin.sh" "$ARCH"
+            cp "$MEILI_MAC_OUT/$ARCH/meili-macos-$ARCH.tar.gz" "$out"
+          else
+            cd "$GITHUB_WORKSPACE"
+            bash "$here/build-linux.sh" "$ARCH" "$RUNNER_TEMP/ssl" "$src" "$RUNNER_TEMP/cross"
+            tar -C "$RUNNER_TEMP/cross/linux-$ARCH" -czf "$out" .
+          fi
+          sha256sum "$out"
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
+        with:
+          name: rtc-${{ matrix.target }}-${{ matrix.arch }}
+          path: ${{ runner.temp }}/meili-${{ matrix.target }}-${{ matrix.arch }}.tar.gz
+          if-no-files-found: error
+          retention-days: 1
+
+  unix-run:
+    name: Verify cross-built ${{ matrix.target }} ${{ matrix.arch }}
+    needs: unix-cross
+    runs-on: ${{ matrix.host }}
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {target: linux, arch: x86_64, host: ubuntu-24.04}
+          - {target: linux, arch: aarch64, host: ubuntu-24.04-arm}
+          - {target: macos, arch: x86_64, host: macos-15-intel}
+          - {target: macos, arch: aarch64, host: macos-26}
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131
+        with:
+          name: rtc-${{ matrix.target }}-${{ matrix.arch }}
+          path: ${{ runner.temp }}/packages
+      - name: Run the downloaded binaries on the target OS
+        shell: bash
+        env:
+          TARGET: ${{ matrix.target }}
+          ARCH: ${{ matrix.arch }}
+        run: |
+          set -euo pipefail
+          if [[ "$RUNNER_OS" == macOS ]] && ! ifconfig lo0 | grep -q 'inet 127\.0\.0\.2 '; then
+            sudo ifconfig lo0 alias 127.0.0.2 up
+            trap 'sudo ifconfig lo0 -alias 127.0.0.2' EXIT
+          fi
+          bundle="$RUNNER_TEMP/packages/meili-$TARGET-$ARCH.tar.gz"
+          shasum -a 256 "$bundle"
+          mkdir "$RUNNER_TEMP/rtc"
+          tar -C "$RUNNER_TEMP/rtc" -xzf "$bundle"
+          bash layers/l2-transport/tests/rtc/platforms/test-unix.sh "$TARGET" "$ARCH" "$RUNNER_TEMP/rtc"
+
+  sanitizers:
+    name: Linux RTC sanitizer (${{ matrix.instrument }})
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        instrument: [thread, 'address,undefined']
+    env:
+      CC: clang
+      CXX: clang++
+      CMAKE_BUILD_PARALLEL_LEVEL: 3
+      ASAN_OPTIONS: detect_leaks=1:halt_on_error=1
+      UBSAN_OPTIONS: halt_on_error=1:print_stacktrace=1
+      TSAN_OPTIONS: halt_on_error=1:second_deadlock_stack=1
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          persist-credentials: false
+      - name: Instrument libdatachannel, usrsctp and the RTC application
+        shell: bash
+        env:
+          INSTRUMENT: ${{ matrix.instrument }}
+        run: |
+          set -euo pipefail
+          src="$RUNNER_TEMP/libdatachannel"
+          deps="$RUNNER_TEMP/rtc-deps"
+          git clone --quiet --depth 1 --branch v0.24.2 https://github.com/paullouisageneau/libdatachannel.git "$src"
+          test "$(git -C "$src" rev-parse HEAD)" = 4e4f4892dccb2a57fe3a490d0c9d958de4244e74
+          git -C "$src" submodule update --init --depth 1 --jobs 4 -- deps/libjuice deps/libsrtp deps/plog deps/usrsctp
+          clang++ --version
+          export CFLAGS="-fsanitize=$INSTRUMENT -g1 -fno-omit-frame-pointer"
+          export CXXFLAGS="$CFLAGS"
+          bash third_party/libdatachannel/build.sh "$src" "$deps" \
+            -DCMAKE_C_FLAGS_RELEASE='-O1 -DNDEBUG' -DCMAKE_CXX_FLAGS_RELEASE='-O1 -DNDEBUG'
+          cmake -S layers/l2-transport -B build-rtc -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_CXX_FLAGS_RELEASE='-O1 -DNDEBUG' -DCMAKE_PREFIX_PATH="$deps/install" \
+            -DMEILI_ENABLE_WEBRTC=ON -DBUILD_TESTING=ON -DMEILI_TEST_TURN=ON
+          cmake --build build-rtc --target l2_tests
+          cd build-rtc/src/rtc/tests
+          ldd ./rtc_tests | grep -F "$deps/install/lib/libdatachannel"
+          ./rtc_tests --gtest_color=no | tee "$RUNNER_TEMP/tests.log"
+          if grep -Eq 'SKIPPED|DISABLED|FAILED' "$RUNNER_TEMP/tests.log"; then exit 1; fi
+          ./rtc_data_benchmark 32 256 128 8
+          ./rtc_data_benchmark 16 64 2048 4
+          ./rtc_tests --gtest_filter='rtc.sctp_retransmits*' --gtest_repeat=6

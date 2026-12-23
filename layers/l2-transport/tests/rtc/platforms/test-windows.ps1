@@ -37,7 +37,7 @@ try {
   if ($LASTEXITCODE -ne 0) { throw "RTC test failure ($LASTEXITCODE)" }
   $result = Get-Content -LiteralPath ".\rtc.json" -Raw | ConvertFrom-Json
   if ($result.tests -le 0 -or $result.failures -or $result.errors -or $result.disabled -or
-      ($result.testsuites | Where-Object { $_.skipped })) { throw "Empty, skipped, disabled or failed RTC tests" }
+      ($result.testsuites.testsuite | Where-Object { $_.status -ne 'RUN' -or $_.result -ne 'COMPLETED' })) { throw "Empty, skipped, disabled or failed RTC tests" }
   $cases = $result.testsuites.testsuite.name
   if ($cases -notcontains 'sctp_retransmits_one_lost_message_during_concurrent_echo' -or
       $cases -notcontains 'ice_restart_keeps_buffered_opus_on_the_nominated_relay') {

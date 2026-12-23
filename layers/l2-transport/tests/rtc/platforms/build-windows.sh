@@ -56,10 +56,7 @@ cp "$root/datachannel/src/LICENSE" "$out/notices/libdatachannel.txt"
 for dep in libjuice libsrtp plog usrsctp; do
   cp "$root/datachannel/src/deps/$dep"/LICENSE* "$out/notices/$dep.txt"
 done
-(
-  cd "$l2/tests/rtc/pion"
-  GOOS=windows GOARCH="$goarch" CGO_ENABLED=0 go test -c -trimpath -mod=readonly -o "$out/pion.exe" .
-)
+bash "$here/build-pion.sh" windows "$goarch" "$out/pion.exe" "$out/notices"
 if [[ -n ${MEILI_LIVEKIT_SOURCE:-} ]]; then
   mkdir "$root/livekit"
   cp "$l2/tests/rtc/"{pion/peer_test.go,livekit/transport_test.go} "$root/livekit/"
