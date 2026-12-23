@@ -27,6 +27,7 @@ done
     cd "$root/src"
     git apply --no-index "$here/ice-restart.patch"
     git apply --no-index "$here/transport-concurrency.patch"
+    git apply --no-index "$here/configuration-algorithm.patch"
     git apply --no-index "$here/srtp-windows-format.patch"
     # Keep the previous SCTP implementation available for paired measurements.
     if [[ ${MEILI_SCTP_MODE:-parallel} == parallel ]]; then
